@@ -503,13 +503,11 @@ class _NexPlayShellState extends State<NexPlayShell> {
     for (final file in files) {
       final path = file.path;
       if (path == null) continue;
-      int bytes = file.size;
-      if (bytes <= 0) {
-        try {
-          final f = File(path);
-          if (f.existsSync()) bytes = f.lengthSync();
-        } catch (_) {}
-      }
+      int bytes = 0;
+      try {
+        final f = File(path);
+        if (f.existsSync()) bytes = f.lengthSync();
+      } catch (_) {}
 
       final existingIdx = updated.indexWhere((v) => v.source == path);
       if (existingIdx != -1) {
