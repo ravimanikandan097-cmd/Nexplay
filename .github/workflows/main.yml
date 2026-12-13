@@ -25,11 +25,11 @@ jobs:
         run: |
           flutter create . --project-name nexplay --org com.nexplay --platforms=android
           cp app_main.dart lib/main.dart
-          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"\/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"\/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"\/>\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"\/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"\/>\n    <application android:requestLegacyExternalStorage="true"/' android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="nexplay"/android:label="NexPlay"/' android/app/src/main/AndroidManifest.xml
           python3 -c "import PIL" 2>/dev/null || python3 -m pip install --break-system-packages -q pillow || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
           python3 -c "from PIL import Image, ImageDraw; img = Image.new('RGBA', (2048, 2048), (25, 35, 34, 255)); d = ImageDraw.Draw(img); d.polygon([(780, 620), (780, 1428), (1460, 1024)], fill=(140, 224, 214, 255)); img.resize((1024, 1024), Image.Resampling.LANCZOS).save('icon.png')"
-          flutter pub add media_kit media_kit_video media_kit_libs_video file_picker shared_preferences
+          flutter pub add media_kit media_kit_video media_kit_libs_video file_picker shared_preferences permission_handler
           flutter pub add --dev flutter_launcher_icons
           printf "\nflutter_launcher_icons:\n  android: true\n  image_path: \"icon.png\"\n  adaptive_icon_background: \"#192322\"\n  adaptive_icon_foreground: \"icon.png\"\n" >> pubspec.yaml
           dart run flutter_launcher_icons
