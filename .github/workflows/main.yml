@@ -1,0 +1,40 @@
+name: Build NexPlay APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Create Project & Configure
+        run: |
+          flutter create . --project-name nexplay --org com.nexplay --platforms=android
+          cp app_main.dart lib/main.dart
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:label="nexplay"/android:label="NexPlay"/' android/app/src/main/AndroidManifest.xml
+          flutter pub add media_kit media_kit_video media_kit_libs_video file_picker
+
+      - name: Build APK
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexPlay-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          
