@@ -54,13 +54,13 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<VideoItem> _playlist = [];
 
   Future<void> _pickLocalVideos() async {
-    final result = await FilePicker.platform.pickFiles(
+    final files = await FilePicker.pickFiles(
       type: FileType.video,
       allowMultiple: true,
     );
-    if (result == null) return;
+    if (files.isEmpty) return;
 
-    final picked = result.files
+    final picked = files
         .where((f) => f.path != null)
         .map((f) => VideoItem(title: f.name, source: f.path!))
         .toList();
@@ -417,13 +417,13 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
   }
 
   Future<void> _loadExternalSubtitle() async {
-    final result = await FilePicker.platform.pickFiles(
+    final files = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['srt', 'vtt', 'ass', 'sub'],
     );
-    if (result != null && result.files.single.path != null) {
+    if (files.isNotEmpty && files.first.path != null) {
       await player.setSubtitleTrack(
-        SubtitleTrack.uri(result.files.single.path!),
+        SubtitleTrack.uri(files.first.path!),
       );
     }
   }
