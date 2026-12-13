@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -492,6 +493,159 @@ class _NexPlayShellState extends State<NexPlayShell> {
   bool _isSearching = false;
   String _searchQuery = '';
   String? _openedFolder;
+  bool _hasFolderPermission = false;
+  bool _hasNotificationPermission = false;
+  bool _permanentlyDenied = false;
+  bool _isScanning = false;
+
+  static const _videoExts = [
+    '.mp4',
+    '.mkv',
+    '.avi',
+    '.mov',
+    '.webm',
+    '.flv',
+    '.wmv',
+    '.m4v',
+    '.3gp',
+    '.ts',
+    '.mts',
+    '.m2ts',
+    '.vob',
+    '.mpg',
+    '.mpeg',
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _requestAllPermissionsAndScan();
+    });
+  }
+
+  Future<void> _requestNotificationOnly() async {
+    if (!Platform.isAndroid) return;
+    final status = await Permission.notification.request();
+    if (!mounted) return;
+    setState(() => _hasNotificationPermission = status.isGranted);
+    if (status.isPermanentlyDenied) {
+      await openAppSettings();
+    }
+  }
+
+  Future<void> _requestAllPermissionsAndScan({bool askAllFiles = false}) async {
+    if (!Platform.isAndroid) {
+      setState(() {
+        _hasFolderPermission = true;
+        _hasNotificationPermission = true;
+      });
+      return;
+    }
+
+    final notifStatus = await Permission.notification.request();
+    final videoStatus = await Permission.videos.request();
+    final storageStatus = await Permission.storage.request();
+
+    bool folderGranted = videoStatus.isGranted || storageStatus.isGranted;
+
+    if (!folderGranted && askAllFiles) {
+      final manageStatus = await Permission.manageExternalStorage.request();
+      folderGranted = manageStatus.isGranted;
+    }
+
+    final permDenied =
+        videoStatus.isPermanentlyDenied && storageStatus.isPermanentlyDenied;
+
+    if (!mounted) return;
+    setState(() {
+      _hasNotificationPermission = notifStatus.isGranted;
+      _hasFolderPermission = folderGranted;
+      _permanentlyDenied = permDenied;
+    });
+
+    if (folderGranted) {
+      await _scanDeviceFolders();
+    }
+  }
+
+  Future<void> _scanDirectorySafe(Directory dir, List<File> found) async {
+    try {
+      final entities = dir.listSync(followLinks: false);
+      for (final entity in entities) {
+        final path = entity.path;
+        final name = path.split('/').last;
+        if (name.startsWith('.')) continue;
+        if (entity is Directory) {
+          if (name == 'Android' && dir.path == '/storage/emulated/0') continue;
+          await _scanDirectorySafe(entity, found);
+        } else if (entity is File) {
+          final lower = name.toLowerCase();
+          if (_videoExts.any((ext) => lower.endsWith(ext))) {
+            found.add(entity);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _scanDeviceFolders() async {
+    if (_isScanning) return;
+    setState(() => _isScanning = true);
+
+    try {
+      final rootDir = Directory('/storage/emulated/0');
+      if (!rootDir.existsSync()) {
+        setState(() => _isScanning = false);
+        return;
+      }
+
+      final foundFiles = <File>[];
+      await _scanDirectorySafe(rootDir, foundFiles);
+
+      final existingMap = {
+        for (final item in widget.library) item.source: item,
+      };
+
+      final merged = <VideoItem>[];
+
+      for (final item in widget.library) {
+        if (item.isNetwork) {
+          merged.add(item);
+        }
+      }
+
+      for (final file in foundFiles) {
+        final path = file.path;
+        final existing = existingMap[path];
+        if (existing != null) {
+          merged.add(existing);
+        } else {
+          int bytes = 0;
+          int modifiedMs = DateTime.now().millisecondsSinceEpoch;
+          try {
+            final stat = file.statSync();
+            bytes = stat.size;
+            modifiedMs = stat.modified.millisecondsSinceEpoch;
+          } catch (_) {}
+          merged.add(
+            VideoItem(
+              title: path.split('/').last,
+              source: path,
+              addedAt: modifiedMs,
+              sizeBytes: bytes,
+            ),
+          );
+        }
+      }
+
+      widget.onLibraryChanged(merged);
+    } finally {
+      if (mounted) {
+        setState(() => _isScanning = false);
+      }
+    }
+  }
 
   Future<void> _pickLocalVideos() async {
     final files = await FilePicker.pickFiles(type: FileType.video);
@@ -612,8 +766,12 @@ class _NexPlayShellState extends State<NexPlayShell> {
         builder: (_) => SettingsScreen(
           settings: widget.settings,
           connections: widget.connections,
+          hasFolderPermission: _hasFolderPermission,
+          hasNotificationPermission: _hasNotificationPermission,
           onSettingsChanged: widget.onSettingsChanged,
           onConnectionsChanged: widget.onConnectionsChanged,
+          onRequestNotificationPermission: _requestNotificationOnly,
+          onRescanFolders: () => _requestAllPermissionsAndScan(askAllFiles: true),
           onClearHistory: () {
             final cleared = widget.library
                 .map((v) => v.copyWith(lastPositionMs: 0))
@@ -734,6 +892,68 @@ class _NexPlayShellState extends State<NexPlayShell> {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
+  Widget _buildPermissionPrompt(ColorScheme cs) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.4),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.folder_open_rounded,
+                size: 56,
+                color: cs.primary,
+              ),
+            ),
+            const SizedBox(height: 18),
+            const Text(
+              'Permissions Required',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Allow NexPlay to access your video folders and notifications.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
+            ),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              onPressed: () async {
+                if (_permanentlyDenied) {
+                  await openAppSettings();
+                } else {
+                  await _requestAllPermissionsAndScan(askAllFiles: true);
+                }
+              },
+              icon: const Icon(Icons.lock_open_rounded),
+              label: Text(
+                _permanentlyDenied
+                    ? 'Open App Settings'
+                    : 'Allow Permissions',
+              ),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: _pickLocalVideos,
+              icon: const Icon(Icons.video_file_outlined),
+              label: const Text('Pick Video Manually'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildMetaChips(VideoItem item, ColorScheme cs) {
     final s = widget.settings;
     final chips = <String>[];
@@ -841,6 +1061,23 @@ class _NexPlayShellState extends State<NexPlayShell> {
   Widget _buildVideosView(List<VideoItem> videos, ColorScheme cs) {
     final s = widget.settings;
 
+    if (!_hasFolderPermission && videos.isEmpty) {
+      return _buildPermissionPrompt(cs);
+    }
+
+    if (_isScanning && videos.isEmpty) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 14),
+            Text('Scanning device folders for videos...'),
+          ],
+        ),
+      );
+    }
+
     if (videos.isEmpty) {
       return Center(
         child: Padding(
@@ -857,17 +1094,18 @@ class _NexPlayShellState extends State<NexPlayShell> {
               Text(
                 _searchQuery.isNotEmpty
                     ? 'No matching videos found'
-                    : 'No videos added yet',
+                    : 'No videos found in folders',
                 style: const TextStyle(
                   fontSize: 17,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                'Tap the play button at the bottom right to open videos from your device.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
+              const SizedBox(height: 14),
+              FilledButton.tonalIcon(
+                onPressed: () =>
+                    _requestAllPermissionsAndScan(askAllFiles: true),
+                icon: const Icon(Icons.refresh_rounded),
+                label: const Text('Scan Folders Again'),
               ),
             ],
           ),
@@ -876,106 +1114,102 @@ class _NexPlayShellState extends State<NexPlayShell> {
     }
 
     if (s.isGridLayout) {
-      return GridView.builder(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          crossAxisSpacing: 14,
-          mainAxisSpacing: 16,
-          childAspectRatio: 1.15,
+      return RefreshIndicator(
+        onRefresh: _scanDeviceFolders,
+        child: GridView.builder(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            crossAxisSpacing: 14,
+            mainAxisSpacing: 16,
+            childAspectRatio: 1.15,
+          ),
+          itemCount: videos.length,
+          itemBuilder: (context, index) {
+            final item = videos[index];
+            return InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => _openPlayer(videos, index),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (s.fieldThumbnail)
+                    Expanded(
+                      child: _buildVideoThumbnail(item, cs, isGrid: true),
+                    ),
+                  const SizedBox(height: 8),
+                  Text(
+                    item.displayTitle,
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
         ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _scanDeviceFolders,
+      child: ListView.builder(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 96),
         itemCount: videos.length,
         itemBuilder: (context, index) {
           final item = videos[index];
           return InkWell(
             borderRadius: BorderRadius.circular(14),
             onTap: () => _openPlayer(videos, index),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                if (s.fieldThumbnail)
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (s.fieldThumbnail) ...[
+                    _buildVideoThumbnail(item, cs),
+                    const SizedBox(width: 14),
+                  ],
                   Expanded(
-                    child: _buildVideoThumbnail(item, cs, isGrid: true),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.displayTitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
+                        if (s.fieldPath) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            item.fullFolderPath,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: cs.onSurfaceVariant,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                        _buildMetaChips(item, cs),
+                      ],
+                    ),
                   ),
-                const SizedBox(height: 8),
-                Text(
-                  item.displayTitle,
-                  maxLines: 2,
-                  textAlign: TextAlign.center,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         },
-      );
-    }
-
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 96),
-      itemCount: videos.length,
-      itemBuilder: (context, index) {
-        final item = videos[index];
-        return InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: () => _openPlayer(videos, index),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                if (s.fieldThumbnail) ...[
-                  _buildVideoThumbnail(item, cs),
-                  const SizedBox(width: 14),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        item.displayTitle,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 15,
-                        ),
-                      ),
-                      if (s.fieldPath) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          item.fullFolderPath,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: cs.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
-                      _buildMetaChips(item, cs),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  icon: Icon(Icons.close, size: 18, color: cs.onSurfaceVariant),
-                  tooltip: 'Remove',
-                  onPressed: () {
-                    final updated = widget.library
-                        .where((v) => v.source != item.source)
-                        .toList();
-                    widget.onLibraryChanged(updated);
-                  },
-                ),
-              ],
-            ),
-          ),
-        );
-      },
+      ),
     );
   }
 
@@ -1005,159 +1239,165 @@ class _NexPlayShellState extends State<NexPlayShell> {
     }
 
     if (s.viewMode == 'tree') {
-      return ListView.builder(
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 96),
+      return RefreshIndicator(
+        onRefresh: _scanDeviceFolders,
+        child: ListView.builder(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 96),
+          itemCount: folderNames.length,
+          itemBuilder: (context, index) {
+            final folder = folderNames[index];
+            final items = grouped[folder]!;
+            return Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                initiallyExpanded: true,
+                leading: Icon(Icons.folder_rounded, color: cs.primary, size: 30),
+                title: Text(
+                  folder,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w600, fontSize: 15),
+                ),
+                subtitle: Text(
+                  '${items.length} ${items.length == 1 ? 'Video' : 'Videos'}',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+                children: items.asMap().entries.map((entry) {
+                  final vid = entry.value;
+                  return ListTile(
+                    contentPadding: const EdgeInsets.only(left: 36, right: 12),
+                    leading: Icon(Icons.play_arrow_rounded, color: cs.primary),
+                    title: Text(
+                      vid.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: s.fieldDuration && vid.durationMs > 0
+                        ? Text(
+                            _formatDuration(vid.durationMs),
+                            style: const TextStyle(fontSize: 11),
+                          )
+                        : null,
+                    onTap: () => _openPlayer(items, entry.key),
+                  );
+                }).toList(),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _scanDeviceFolders,
+      child: ListView.builder(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 96),
         itemCount: folderNames.length,
         itemBuilder: (context, index) {
           final folder = folderNames[index];
           final items = grouped[folder]!;
-          return Theme(
-            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-            child: ExpansionTile(
-              initiallyExpanded: true,
-              leading: Icon(Icons.folder_rounded, color: cs.primary, size: 30),
-              title: Text(
-                folder,
-                style:
-                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-              ),
-              subtitle: Text(
-                '${items.length} ${items.length == 1 ? 'Video' : 'Videos'}',
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-              ),
-              children: items.asMap().entries.map((entry) {
-                final vid = entry.value;
-                return ListTile(
-                  contentPadding: const EdgeInsets.only(left: 36, right: 12),
-                  leading: Icon(Icons.play_arrow_rounded, color: cs.primary),
-                  title: Text(
-                    vid.displayTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: s.fieldDuration && vid.durationMs > 0
-                      ? Text(
-                          _formatDuration(vid.durationMs),
-                          style: const TextStyle(fontSize: 11),
-                        )
-                      : null,
-                  onTap: () => _openPlayer(items, entry.key),
-                );
-              }).toList(),
-            ),
-          );
-        },
-      );
-    }
+          final totalMs = items.fold<int>(0, (sum, v) => sum + v.durationMs);
 
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 96),
-      itemCount: folderNames.length,
-      itemBuilder: (context, index) {
-        final folder = folderNames[index];
-        final items = grouped[folder]!;
-        final totalMs = items.fold<int>(0, (sum, v) => sum + v.durationMs);
-
-        return InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: () => setState(() => _openedFolder = folder),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 82,
-                  height: 62,
-                  child: Stack(
-                    children: [
-                      Center(
-                        child: Icon(
-                          folder == 'Network Streams'
-                              ? Icons.cloud_rounded
-                              : Icons.folder_rounded,
-                          size: 64,
-                          color: cs.surfaceContainerHighest,
+          return InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: () => setState(() => _openedFolder = folder),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 82,
+                    height: 62,
+                    child: Stack(
+                      children: [
+                        Center(
+                          child: Icon(
+                            folder == 'Network Streams'
+                                ? Icons.cloud_rounded
+                                : Icons.folder_rounded,
+                            size: 64,
+                            color: cs.surfaceContainerHighest,
+                          ),
                         ),
-                      ),
-                      if (s.fieldFolderDuration && totalMs > 0)
-                        Positioned(
-                          right: 6,
-                          bottom: 6,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.72),
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            child: Text(
-                              _formatDuration(totalMs),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w600,
+                        if (s.fieldFolderDuration && totalMs > 0)
+                          Positioned(
+                            right: 6,
+                            bottom: 6,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.72),
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: Text(
+                                _formatDuration(totalMs),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        folder,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 16,
-                        ),
-                      ),
-                      if (s.fieldPath) ...[
-                        const SizedBox(height: 2),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          items.first.parentPath,
+                          folder,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: cs.onSurfaceVariant,
-                            fontSize: 12,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 16,
+                          ),
+                        ),
+                        if (s.fieldPath) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            items.first.parentPath,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: cs.onSurfaceVariant,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: cs.secondaryContainer.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            '${items.length} ${items.length == 1 ? 'Video' : 'Videos'}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSecondaryContainer,
+                            ),
                           ),
                         ),
                       ],
-                      const SizedBox(height: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: cs.secondaryContainer.withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          '${items.length} ${items.length == 1 ? 'Video' : 'Videos'}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: cs.onSecondaryContainer,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -1345,6 +1585,18 @@ class _NexPlayShellState extends State<NexPlayShell> {
         actions: [
           if (_bottomTab == 0 && !_isSearching) ...[
             IconButton(
+              icon: _isScanning
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded),
+              tooltip: 'Scan Folders',
+              onPressed: () =>
+                  _requestAllPermissionsAndScan(askAllFiles: true),
+            ),
+            IconButton(
               icon: const Icon(Icons.search_rounded),
               tooltip: 'Search',
               onPressed: () => setState(() => _isSearching = true),
@@ -1401,7 +1653,7 @@ class _NexPlayShellState extends State<NexPlayShell> {
                 borderRadius: BorderRadius.circular(18),
               ),
               onPressed: _pickLocalVideos,
-              tooltip: 'Open Video',
+              tooltip: 'Open Video File',
               child: const Icon(Icons.play_arrow_rounded, size: 30),
             )
           : null,
@@ -1831,11 +2083,26 @@ class _AddConnectionScreenState extends State<AddConnectionScreen> {
   }
 }
 
+class _OptionChoice<T> {
+  final T value;
+  final String label;
+  final Color? dotColor;
+  const _OptionChoice({
+    required this.value,
+    required this.label,
+    this.dotColor,
+  });
+}
+
 class SettingsScreen extends StatefulWidget {
   final AppSettings settings;
   final List<NetworkConnection> connections;
+  final bool hasFolderPermission;
+  final bool hasNotificationPermission;
   final ValueChanged<AppSettings> onSettingsChanged;
   final ValueChanged<List<NetworkConnection>> onConnectionsChanged;
+  final Future<void> Function() onRequestNotificationPermission;
+  final Future<void> Function() onRescanFolders;
   final VoidCallback onClearHistory;
   final VoidCallback onClearLibrary;
 
@@ -1843,8 +2110,12 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.settings,
     required this.connections,
+    required this.hasFolderPermission,
+    required this.hasNotificationPermission,
     required this.onSettingsChanged,
     required this.onConnectionsChanged,
+    required this.onRequestNotificationPermission,
+    required this.onRescanFolders,
     required this.onClearHistory,
     required this.onClearLibrary,
   });
@@ -1855,16 +2126,75 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late AppSettings s;
+  late bool _notifAllowed;
+  late bool _folderAllowed;
 
   @override
   void initState() {
     super.initState();
     s = widget.settings;
+    _notifAllowed = widget.hasNotificationPermission;
+    _folderAllowed = widget.hasFolderPermission;
   }
 
   void _update() {
     setState(() {});
     widget.onSettingsChanged(s);
+  }
+
+  Future<void> _pickOption<T>({
+    required String title,
+    required T currentValue,
+    required List<_OptionChoice<T>> options,
+    required ValueChanged<T> onSelected,
+  }) async {
+    final cs = Theme.of(context).colorScheme;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        contentPadding: const EdgeInsets.only(top: 12, bottom: 8),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: options.map((opt) {
+              final selected = opt.value == currentValue;
+              return ListTile(
+                leading: Icon(
+                  selected
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+                title: Text(
+                  opt.label,
+                  style: TextStyle(
+                    fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+                  ),
+                ),
+                trailing: opt.dotColor != null
+                    ? CircleAvatar(
+                        radius: 10,
+                        backgroundColor: opt.dotColor,
+                      )
+                    : null,
+                onTap: () {
+                  onSelected(opt.value);
+                  _update();
+                  Navigator.pop(ctx);
+                },
+              );
+            }).toList(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _showExportDialog() async {
@@ -1875,7 +2205,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         builder: (ctx, setModalState) {
           final payload = <String, dynamic>{
             'app': 'NexPlay',
-            'version': '3.2.0',
+            'version': '3.6.0',
             'settings': s.toJson(),
             if (includeConnections)
               'connections': widget.connections.map((c) => c.toJson()).toList(),
@@ -2051,7 +2381,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     const resizeNames = ['Fit', 'Crop (Zoom)', 'Stretch', '100% Original'];
     const orientationNames = {
       'auto': 'Auto Sensor',
@@ -2091,18 +2420,68 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
+          _sectionTitle('Permissions', cs),
+          _groupCard(cs, [
+            ListTile(
+              leading: const Icon(Icons.notifications_active_outlined),
+              title: const Text('Notification permission'),
+              subtitle: Text(_notifAllowed ? 'Allowed' : 'Tap to allow'),
+              trailing: Icon(
+                _notifAllowed ? Icons.check_circle_rounded : Icons.chevron_right,
+                color: _notifAllowed ? cs.primary : null,
+              ),
+              onTap: () async {
+                await widget.onRequestNotificationPermission();
+                final st = await Permission.notification.status;
+                if (mounted) setState(() => _notifAllowed = st.isGranted);
+              },
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.folder_open_rounded),
+              title: const Text('Folder & video access'),
+              subtitle: Text(
+                _folderAllowed ? 'Allowed • Tap to rescan' : 'Tap to allow',
+              ),
+              trailing: Icon(
+                _folderAllowed ? Icons.check_circle_rounded : Icons.chevron_right,
+                color: _folderAllowed ? cs.primary : null,
+              ),
+              onTap: () async {
+                await widget.onRescanFolders();
+                final v = await Permission.videos.status;
+                final st = await Permission.storage.status;
+                if (mounted) {
+                  setState(() => _folderAllowed = v.isGranted || st.isGranted);
+                }
+              },
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.admin_panel_settings_outlined),
+              title: const Text('System app permissions'),
+              subtitle: const Text('Open Android permission settings'),
+              trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+              onTap: () => openAppSettings(),
+            ),
+          ]),
           _sectionTitle('Appearance', cs),
           _groupCard(cs, [
             ListTile(
               leading: const Icon(Icons.dark_mode_outlined),
               title: const Text('Dark theme'),
               subtitle: Text(themeLabels[s.themeMode] ?? 'System Default'),
-              onTap: () {
-                const modes = ['system', 'light', 'dark'];
-                s.themeMode =
-                    modes[(modes.indexOf(s.themeMode) + 1) % modes.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<String>(
+                title: 'Dark theme',
+                currentValue: s.themeMode,
+                options: const [
+                  _OptionChoice(value: 'system', label: 'System Default'),
+                  _OptionChoice(value: 'light', label: 'Light'),
+                  _OptionChoice(value: 'dark', label: 'Dark'),
+                ],
+                onSelected: (v) => s.themeMode = v,
+              ),
             ),
             const Divider(height: 1),
             SwitchListTile(
@@ -2124,12 +2503,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
               subtitle: Text(
                 accentLabels[s.seedColorValue] ?? 'Material Teal (Default)',
               ),
-              onTap: () {
-                final keys = accentLabels.keys.toList();
-                s.seedColorValue =
-                    keys[(keys.indexOf(s.seedColorValue) + 1) % keys.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<int>(
+                title: 'Dynamic color theme',
+                currentValue: s.seedColorValue,
+                options: const [
+                  _OptionChoice(
+                    value: 0xFF006A63,
+                    label: 'Material Teal (Default)',
+                    dotColor: Color(0xFF006A63),
+                  ),
+                  _OptionChoice(
+                    value: 0xFF0061A4,
+                    label: 'Ocean Blue',
+                    dotColor: Color(0xFF0061A4),
+                  ),
+                  _OptionChoice(
+                    value: 0xFF6750A4,
+                    label: 'Material Purple',
+                    dotColor: Color(0xFF6750A4),
+                  ),
+                  _OptionChoice(
+                    value: 0xFF2E7D32,
+                    label: 'Forest Green',
+                    dotColor: Color(0xFF2E7D32),
+                  ),
+                  _OptionChoice(
+                    value: 0xFFBA1A1A,
+                    label: 'Crimson Red',
+                    dotColor: Color(0xFFBA1A1A),
+                  ),
+                ],
+                onSelected: (v) => s.seedColorValue = v,
+              ),
             ),
           ]),
           _sectionTitle('Player & Audio', cs),
@@ -2138,21 +2544,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
               leading: const Icon(Icons.speed_rounded),
               title: const Text('Default playback speed'),
               subtitle: Text('${s.defaultSpeed}x'),
-              onTap: () {
-                s.defaultSpeed = speeds[
-                    (speeds.indexOf(s.defaultSpeed) + 1) % speeds.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<double>(
+                title: 'Default playback speed',
+                currentValue: s.defaultSpeed,
+                options: const [
+                  _OptionChoice(value: 0.5, label: '0.5x'),
+                  _OptionChoice(value: 0.75, label: '0.75x'),
+                  _OptionChoice(value: 1.0, label: '1.0x (Normal)'),
+                  _OptionChoice(value: 1.25, label: '1.25x'),
+                  _OptionChoice(value: 1.5, label: '1.5x'),
+                  _OptionChoice(value: 2.0, label: '2.0x'),
+                ],
+                onSelected: (v) => s.defaultSpeed = v,
+              ),
             ),
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.aspect_ratio_rounded),
               title: const Text('Default resize mode'),
               subtitle: Text(resizeNames[s.defaultResizeIndex.clamp(0, 3)]),
-              onTap: () {
-                s.defaultResizeIndex = (s.defaultResizeIndex + 1) % 4;
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<int>(
+                title: 'Default resize mode',
+                currentValue: s.defaultResizeIndex,
+                options: const [
+                  _OptionChoice(value: 0, label: 'Fit'),
+                  _OptionChoice(value: 1, label: 'Crop (Zoom)'),
+                  _OptionChoice(value: 2, label: 'Stretch'),
+                  _OptionChoice(value: 3, label: '100% Original'),
+                ],
+                onSelected: (v) => s.defaultResizeIndex = v,
+              ),
             ),
             const Divider(height: 1),
             ListTile(
@@ -2160,12 +2583,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: const Text('Player screen orientation'),
               subtitle:
                   Text(orientationNames[s.defaultOrientation] ?? 'Auto Sensor'),
-              onTap: () {
-                const keys = ['auto', 'landscape', 'portrait'];
-                s.defaultOrientation = keys[
-                    (keys.indexOf(s.defaultOrientation) + 1) % keys.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<String>(
+                title: 'Player screen orientation',
+                currentValue: s.defaultOrientation,
+                options: const [
+                  _OptionChoice(value: 'auto', label: 'Auto Sensor'),
+                  _OptionChoice(value: 'landscape', label: 'Landscape'),
+                  _OptionChoice(value: 'portrait', label: 'Portrait'),
+                ],
+                onSelected: (v) => s.defaultOrientation = v,
+              ),
             ),
             const Divider(height: 1),
             SwitchListTile(
@@ -2264,24 +2692,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
               leading: const Icon(Icons.text_fields_rounded),
               title: const Text('Subtitle text size'),
               subtitle: Text('${s.subtitleSize.toInt()} sp'),
-              onTap: () {
-                const sizes = [18.0, 22.0, 24.0, 30.0, 36.0];
-                s.subtitleSize =
-                    sizes[(sizes.indexOf(s.subtitleSize) + 1) % sizes.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<double>(
+                title: 'Subtitle text size',
+                currentValue: s.subtitleSize,
+                options: const [
+                  _OptionChoice(value: 18.0, label: '18 sp (Small)'),
+                  _OptionChoice(value: 22.0, label: '22 sp (Medium)'),
+                  _OptionChoice(value: 24.0, label: '24 sp (Default)'),
+                  _OptionChoice(value: 30.0, label: '30 sp (Large)'),
+                  _OptionChoice(value: 36.0, label: '36 sp (Extra Large)'),
+                ],
+                onSelected: (v) => s.subtitleSize = v,
+              ),
             ),
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.format_color_text_rounded),
               title: const Text('Subtitle color'),
               subtitle: Text(subColors[s.subtitleColorValue] ?? 'White'),
-              onTap: () {
-                final keys = subColors.keys.toList();
-                s.subtitleColorValue = keys[
-                    (keys.indexOf(s.subtitleColorValue) + 1) % keys.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<int>(
+                title: 'Subtitle color',
+                currentValue: s.subtitleColorValue,
+                options: const [
+                  _OptionChoice(
+                    value: 0xFFFFFFFF,
+                    label: 'White',
+                    dotColor: Color(0xFFFFFFFF),
+                  ),
+                  _OptionChoice(
+                    value: 0xFFFFEB3B,
+                    label: 'Yellow',
+                    dotColor: Color(0xFFFFEB3B),
+                  ),
+                  _OptionChoice(
+                    value: 0xFF8CE0D6,
+                    label: 'Mint Teal',
+                    dotColor: Color(0xFF8CE0D6),
+                  ),
+                  _OptionChoice(
+                    value: 0xFF69F0AE,
+                    label: 'Green',
+                    dotColor: Color(0xFF69F0AE),
+                  ),
+                ],
+                onSelected: (v) => s.subtitleColorValue = v,
+              ),
             ),
             const Divider(height: 1),
             ListTile(
@@ -2289,13 +2746,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: const Text('Subtitle vertical position'),
               subtitle:
                   Text('${s.subtitleBottomPadding.toInt()} px from bottom'),
-              onTap: () {
-                const offsets = [16.0, 28.0, 48.0, 72.0, 100.0];
-                s.subtitleBottomPadding = offsets[
-                    (offsets.indexOf(s.subtitleBottomPadding) + 1) %
-                        offsets.length];
-                _update();
-              },
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _pickOption<double>(
+                title: 'Subtitle vertical position',
+                currentValue: s.subtitleBottomPadding,
+                options: const [
+                  _OptionChoice(value: 16.0, label: '16 px (Low)'),
+                  _OptionChoice(value: 28.0, label: '28 px (Default)'),
+                  _OptionChoice(value: 48.0, label: '48 px (Medium)'),
+                  _OptionChoice(value: 72.0, label: '72 px (High)'),
+                  _OptionChoice(value: 100.0, label: '100 px (Top Offset)'),
+                ],
+                onSelected: (v) => s.subtitleBottomPadding = v,
+              ),
             ),
           ]),
           _sectionTitle('Backup & Restore', cs),
@@ -2358,7 +2821,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               leading: Icon(Icons.info_outline_rounded),
               title: Text('NexPlay Material You'),
               subtitle: Text(
-                'Version 3.2.0 • HEVC / AV1 / AC-3 / DTS / HLS / ASS Engine',
+                'Version 3.6.0 • HEVC / AV1 / AC-3 / DTS / HLS / ASS Engine',
               ),
             ),
           ]),
@@ -2414,6 +2877,7 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
   StreamSubscription<Playlist>? _playlistSub;
   StreamSubscription<Duration>? _positionSub;
   Timer? _sleepTimer;
+  Timer? _hudHideTimer;
 
   int _currentIndex = 0;
   bool _isLocked = false;
@@ -2427,6 +2891,14 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
   int _loopMode = 0;
   int _sleepMinutesLeft = 0;
   bool _resumedInitial = false;
+
+  // Live Seek HUD state
+  bool _isSeekingHudVisible = false;
+  Duration _dragStartPos = Duration.zero;
+  Duration _seekPreviewPosition = Duration.zero;
+  double _dragAccumulatedSec = 0.0;
+  int _seekDeltaSeconds = 0;
+  TapDownDetails? _doubleTapDetails;
 
   static const _resizeFits = [
     BoxFit.contain,
@@ -2535,6 +3007,7 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
       );
     }
     _sleepTimer?.cancel();
+    _hudHideTimer?.cancel();
     _playlistSub?.cancel();
     _positionSub?.cancel();
     _transformCtrl.dispose();
@@ -2542,6 +3015,103 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     player.dispose();
     super.dispose();
+  }
+
+  String _formatPlayerDuration(Duration d) {
+    final totalSec = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final h = totalSec ~/ 3600;
+    final m = ((totalSec % 3600) ~/ 60).toString().padLeft(2, '0');
+    final s = (totalSec % 60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+
+  String _formatSeekDelta(int deltaSec) {
+    final sign = deltaSec >= 0 ? '+' : '-';
+    final absSec = deltaSec.abs();
+    return '$sign${absSec}s';
+  }
+
+  void _scheduleHideSeekHud() {
+    _hudHideTimer?.cancel();
+    _hudHideTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) {
+        setState(() => _isSeekingHudVisible = false);
+      }
+    });
+  }
+
+  void _onHorizontalSeekStart(DragStartDetails details) {
+    _hudHideTimer?.cancel();
+    setState(() {
+      _dragStartPos = player.state.position;
+      _seekPreviewPosition = _dragStartPos;
+      _dragAccumulatedSec = 0.0;
+      _seekDeltaSeconds = 0;
+      _isSeekingHudVisible = true;
+    });
+  }
+
+  void _onHorizontalSeekUpdate(DragUpdateDetails details) {
+    final durMs = player.state.duration.inMilliseconds;
+    if (durMs <= 0) return;
+
+    final screenWidth = MediaQuery.of(context).size.width;
+    final deltaSec = (details.delta.dx / screenWidth) * 90.0;
+    _dragAccumulatedSec += deltaSec;
+
+    final targetMs = (_dragStartPos.inMilliseconds +
+            (_dragAccumulatedSec * 1000).round())
+        .clamp(0, durMs);
+    final actualDeltaSec =
+        ((targetMs - _dragStartPos.inMilliseconds) / 1000).round();
+
+    setState(() {
+      _seekDeltaSeconds = actualDeltaSec;
+      _seekPreviewPosition = Duration(milliseconds: targetMs);
+      _isSeekingHudVisible = true;
+    });
+  }
+
+  void _onHorizontalSeekEnd(DragEndDetails details) {
+    if (player.state.duration.inMilliseconds > 0) {
+      player.seek(_seekPreviewPosition);
+    }
+    _scheduleHideSeekHud();
+  }
+
+  void _handleDoubleTap() {
+    if (_isLocked || _isDraggingSubtitle || _doubleTapDetails == null) return;
+    final width = MediaQuery.of(context).size.width;
+    final dx = _doubleTapDetails!.localPosition.dx;
+    final dur = player.state.duration;
+    if (dur.inMilliseconds <= 0) return;
+
+    if (dx < width * 0.35) {
+      _applyQuickSeek(-10);
+    } else if (dx > width * 0.65) {
+      _applyQuickSeek(10);
+    } else {
+      player.playOrPause();
+    }
+  }
+
+  void _applyQuickSeek(int deltaSec) {
+    final dur = player.state.duration;
+    final current =
+        _isSeekingHudVisible ? _seekPreviewPosition : player.state.position;
+    final newDelta =
+        _isSeekingHudVisible ? (_seekDeltaSeconds + deltaSec) : deltaSec;
+    final targetMs =
+        (current.inMilliseconds + deltaSec * 1000).clamp(0, dur.inMilliseconds);
+    final target = Duration(milliseconds: targetMs);
+
+    player.seek(target);
+    setState(() {
+      _seekDeltaSeconds = newDelta;
+      _seekPreviewPosition = target;
+      _isSeekingHudVisible = true;
+    });
+    _scheduleHideSeekHud();
   }
 
   void _toggleOrientation() {
@@ -2868,6 +3438,54 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
     );
   }
 
+  void _showQueueSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF192322),
+      builder: (_) => SafeArea(
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: widget.videos.length + 1,
+          itemBuilder: (ctx, idx) {
+            if (idx == 0) {
+              return const ListTile(
+                title: Text(
+                  'Up Next / Queue',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              );
+            }
+            final vIdx = idx - 1;
+            final vid = widget.videos[vIdx];
+            final active = vIdx == _currentIndex;
+            return ListTile(
+              leading: Icon(
+                active ? Icons.play_arrow_rounded : Icons.movie_outlined,
+                color: active ? _accent : Colors.white54,
+              ),
+              title: Text(
+                vid.displayTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: active ? _accent : Colors.white,
+                  fontWeight: active ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
+              onTap: () {
+                player.jump(vIdx);
+                Navigator.pop(ctx);
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   void _showVideoInfoDialog() {
     final vid = widget.videos[_currentIndex];
     final w = player.state.width ?? 0;
@@ -2912,8 +3530,8 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
     return MaterialVideoControlsThemeData(
       volumeGesture: widget.settings.volumeGesture,
       brightnessGesture: widget.settings.brightnessGesture,
-      seekGesture: widget.settings.seekGesture,
-      seekOnDoubleTap: true,
+      seekGesture: false,
+      seekOnDoubleTap: false,
       speedUpOnLongPress: widget.settings.speedUpOnLongPress,
       seekBarPositionColor: _accent,
       seekBarThumbColor: _accent,
@@ -2934,78 +3552,45 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
             ),
           ),
         ),
-        IconButton(
-          icon: const Icon(Icons.subtitles_rounded, color: Colors.white),
-          tooltip: 'Subtitles',
-          onPressed: _showSubtitleSheet,
-        ),
-        IconButton(
-          icon: const Icon(Icons.audiotrack_rounded, color: Colors.white),
-          tooltip: 'Audio Track',
-          onPressed: _showAudioSheet,
-        ),
-        TextButton(
-          onPressed: _showSpeedSheet,
-          child: Text(
-            '${_speed}x',
-            style: const TextStyle(
-              color: _accent,
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            border: Border.all(color: Colors.white54),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: const Text(
+            'HW',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 10,
               fontWeight: FontWeight.bold,
             ),
           ),
         ),
         IconButton(
-          icon: Icon(
-            Icons.volume_up_rounded,
-            color: _volumeBoost > 100 ? _accent : Colors.white,
-          ),
-          tooltip: 'Volume Boost',
-          onPressed: _showVolumeBoostSheet,
+          icon: const Icon(Icons.playlist_play_rounded, color: Colors.white),
+          tooltip: 'Queue',
+          onPressed: _showQueueSheet,
         ),
-        PopupMenuButton<String>(
-          icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
-          onSelected: (val) {
-            if (val == 'sleep') _showSleepTimerSheet();
-            if (val == 'info') _showVideoInfoDialog();
-          },
-          itemBuilder: (_) => [
-            PopupMenuItem(
-              value: 'sleep',
-              child: Text(
-                _sleepMinutesLeft > 0
-                    ? 'Sleep Timer (${_sleepMinutesLeft}m left)'
-                    : 'Sleep Timer',
-              ),
-            ),
-            const PopupMenuItem(
-              value: 'info',
-              child: Text('Media Properties'),
-            ),
-          ],
+        IconButton(
+          icon: const Icon(Icons.music_note_rounded, color: Colors.white),
+          tooltip: 'Audio Track',
+          onPressed: _showAudioSheet,
+        ),
+        IconButton(
+          icon: const Icon(Icons.subtitles_rounded, color: Colors.white),
+          tooltip: 'Subtitles',
+          onPressed: _showSubtitleSheet,
         ),
       ],
       bottomButtonBar: [
-        const MaterialPositionIndicator(),
-        const Spacer(),
-        if (widget.videos.length > 1) ...[
-          IconButton(
-            icon: const Icon(Icons.skip_previous_rounded, color: Colors.white),
-            tooltip: 'Previous',
-            onPressed: () => player.previous(),
-          ),
-          IconButton(
-            icon: const Icon(Icons.skip_next_rounded, color: Colors.white),
-            tooltip: 'Next',
-            onPressed: () => player.next(),
-          ),
-        ],
         IconButton(
           icon: const Icon(Icons.lock_open_rounded, color: Colors.white),
           tooltip: 'Lock Controls',
           onPressed: () => setState(() => _isLocked = true),
         ),
         IconButton(
-          icon: const Icon(Icons.aspect_ratio_rounded, color: Colors.white),
+          icon: const Icon(Icons.crop_free_rounded, color: Colors.white),
           tooltip: 'Resize Mode',
           onPressed: _cycleResize,
         ),
@@ -3019,6 +3604,30 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
         ),
         IconButton(
           icon: Icon(
+            Icons.headphones_rounded,
+            color: _volumeBoost > 100 ? _accent : Colors.white,
+          ),
+          tooltip: 'Volume Boost',
+          onPressed: _showVolumeBoostSheet,
+        ),
+        IconButton(
+          icon: const Icon(Icons.shuffle_rounded, color: Colors.white),
+          tooltip: 'Sleep Timer & Info',
+          onPressed: _showSleepTimerSheet,
+        ),
+        TextButton(
+          onPressed: _showSpeedSheet,
+          child: Text(
+            _speed.toString(),
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        const Spacer(),
+        IconButton(
+          icon: Icon(
             _isLandscape
                 ? Icons.screen_lock_portrait_rounded
                 : Icons.screen_rotation_rounded,
@@ -3027,6 +3636,11 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
           tooltip: 'Rotate Screen',
           onPressed: _toggleOrientation,
         ),
+        IconButton(
+          icon: const Icon(Icons.info_outline_rounded, color: Colors.white),
+          tooltip: 'Media Info',
+          onPressed: _showVideoInfoDialog,
+        ),
       ],
     );
   }
@@ -3034,6 +3648,10 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
   @override
   Widget build(BuildContext context) {
     final controlsTheme = _buildControlsTheme();
+    final canSwipeSeek = widget.settings.seekGesture &&
+        !_isLocked &&
+        !_isDraggingSubtitle &&
+        _zoomScale <= 1.02;
 
     final videoWidget = MaterialVideoControlsTheme(
       normal: controlsTheme,
@@ -3064,22 +3682,86 @@ class _NexPlayerScreenState extends State<NexPlayerScreen> {
       body: Stack(
         children: [
           Center(
-            child: widget.settings.pinchToZoom && !_isLocked
-                ? InteractiveViewer(
-                    transformationController: _transformCtrl,
-                    minScale: 1.0,
-                    maxScale: 4.0,
-                    panEnabled: _zoomScale > 1.02,
-                    onInteractionUpdate: (_) {
-                      final scale = _transformCtrl.value.getMaxScaleOnAxis();
-                      if ((scale - _zoomScale).abs() > 0.02) {
-                        setState(() => _zoomScale = scale);
-                      }
-                    },
-                    child: videoWidget,
-                  )
-                : videoWidget,
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onDoubleTapDown: (d) => _doubleTapDetails = d,
+              onDoubleTap: _handleDoubleTap,
+              onHorizontalDragStart:
+                  canSwipeSeek ? _onHorizontalSeekStart : null,
+              onHorizontalDragUpdate:
+                  canSwipeSeek ? _onHorizontalSeekUpdate : null,
+              onHorizontalDragEnd: canSwipeSeek ? _onHorizontalSeekEnd : null,
+              child: widget.settings.pinchToZoom && !_isLocked
+                  ? InteractiveViewer(
+                      transformationController: _transformCtrl,
+                      minScale: 1.0,
+                      maxScale: 4.0,
+                      panEnabled: _zoomScale > 1.02,
+                      onInteractionUpdate: (_) {
+                        final scale = _transformCtrl.value.getMaxScaleOnAxis();
+                        if ((scale - _zoomScale).abs() > 0.02) {
+                          setState(() => _zoomScale = scale);
+                        }
+                      },
+                      child: videoWidget,
+                    )
+                  : videoWidget,
+            ),
           ),
+          if (_isSeekingHudVisible && !_isLocked)
+            Center(
+              child: IgnorePointer(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 22,
+                    vertical: 14,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.80),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: _accent.withValues(alpha: 0.55),
+                      width: 1.2,
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _seekDeltaSeconds >= 0
+                                ? Icons.fast_forward_rounded
+                                : Icons.fast_rewind_rounded,
+                            color: _accent,
+                            size: 26,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            _formatSeekDelta(_seekDeltaSeconds),
+                            style: const TextStyle(
+                              color: _accent,
+                              fontSize: 24,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '${_formatPlayerDuration(_seekPreviewPosition)} / ${_formatPlayerDuration(player.state.duration)}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (_zoomScale > 1.05 && !_isLocked)
             Positioned(
               top: 20,
