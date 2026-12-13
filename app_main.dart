@@ -56,7 +56,6 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _pickLocalVideos() async {
     final files = await FilePicker.pickFiles(
       type: FileType.video,
-      allowMultiple: true,
     );
     if (files.isEmpty) return;
 
